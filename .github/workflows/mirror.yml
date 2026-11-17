@@ -3,9 +3,9 @@ name: Mirror eee.buet.ac.bd to buet-eee.github.io
 on:
   workflow_dispatch:
   schedule:
-    # 23:00 UTC = 05:00 Asia/Dhaka (UTC+6, no DST). GitHub may start
-    # scheduled runs late under load.
-    - cron: "0 23 * * *"
+    # Fridays 11:00 UTC = 17:00 Asia/Dhaka (UTC+6, no DST). GitHub may
+    # start scheduled runs late under load.
+    - cron: "0 11 * * 5"
 
 permissions:
   contents: read
