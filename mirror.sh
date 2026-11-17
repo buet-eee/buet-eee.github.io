@@ -2,109 +2,145 @@
 set -euo pipefail
 
 SITE_URL="https://eee.buet.ac.bd/"
-HOST="eee.buet.ac.bd"
 
 # Output directory that will be published to GitHub Pages
 OUT_DIR="public"
 
-# Banner settings
+# Canonical base: every mirrored page points to its counterpart on this site
 PRIMARY_URL="https://eee.buet.ac.bd/"
 BANNER_TEXT='This is a read-only mirror for availability. The authoritative website is <a href="https://eee.buet.ac.bd/" rel="noopener noreferrer">eee.buet.ac.bd</a>.'
+
+# Sanity thresholds: refuse to deploy a crawl smaller than this
+# (the origin homepage alone links to ~60 internal pages).
+MIN_HTML_FILES="${MIN_HTML_FILES:-100}"
+HOMEPAGE_MARKER="Electrical and Electronic Engineering"
 
 rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}"
 
 # Crawl and convert into a static, browsable mirror.
-# Some assets may return 404/403 intermittently; do not abort solely on those.
+# Individual 404s/timeouts are tolerated; the sanity checks below decide
+# whether the result is deployable.
 set +e
-
-#wget --continue --no-verbose --retry-connrefused --waitretry=2 --timeout=30 --tries=3 $URL || echo "Warning: $URL not found, skipping."
 wget \
   --mirror \
   --page-requisites \
-  --continue \
+  --convert-links \
+  --adjust-extension \
+  --no-host-directories \
+  --execute robots=off \
   --retry-connrefused \
   --waitretry=2 \
   --tries=3 \
-  --convert-links \
-  --adjust-extension \
-  --no-parent \
-  --execute robots=off \
-  --domains="${HOST}" \
   --timeout=60 \
-  --tries=3 \
-  --random-wait \
   --wait=2 \
-  --server-response \
-  --content-on-error \
+  --random-wait \
+  --no-verbose \
   --directory-prefix="${OUT_DIR}" \
   "${SITE_URL}"
 WGET_RC=$?
 set -e
-# Move content to Pages root (wget typically creates public/eee.buet.ac.bd/...)
-if [ -d "${OUT_DIR}/${HOST}" ]; then
-  shopt -s dotglob
-  mv "${OUT_DIR}/${HOST}/"* "${OUT_DIR}/"
-  rmdir "${OUT_DIR}/${HOST}" || true
-  shopt -u dotglob
-fi
+echo "wget exit code: ${WGET_RC}"
 
-# Defensive robots.txt (meta noindex is the real control)
-cat > "${OUT_DIR}/robots.txt" <<'EOF'
-User-agent: *
-Disallow: /
-EOF
+# wget reports the lowest-numbered error when several occur, so a single
+# network timeout (4) masks server errors (8). Accept 0/4/8 and rely on the
+# content checks below; anything else (I/O, SSL, parse errors...) is fatal.
+case "${WGET_RC}" in
+  0|4|8) ;;
+  *) echo "wget failed with exit code ${WGET_RC}; refusing to deploy."; exit 1 ;;
+esac
 
-# Hard fail if we do not have a homepage
+# --- Sanity checks: never replace a good mirror with a broken crawl ---
 if [ ! -f "${OUT_DIR}/index.html" ]; then
   echo "Error: ${OUT_DIR}/index.html not found after mirroring."
-  echo "Debug: listing possible index.html files:"
-  find "${OUT_DIR}" -maxdepth 4 -type f -name "index.html" | head -n 30 || true
+  find "${OUT_DIR}" -maxdepth 3 -type f -name "*.html" | head -n 30 || true
+  exit 1
+fi
+if ! grep -q "${HOMEPAGE_MARKER}" "${OUT_DIR}/index.html"; then
+  echo "Error: homepage does not contain '${HOMEPAGE_MARKER}'; origin likely returned an error page."
+  exit 1
+fi
+HTML_COUNT=$(find "${OUT_DIR}" -type f -name "*.html" | wc -l)
+FILE_COUNT=$(find "${OUT_DIR}" -type f | wc -l)
+echo "Crawled ${HTML_COUNT} HTML files, ${FILE_COUNT} files total, $(du -sh "${OUT_DIR}" | cut -f1)."
+if [ "${HTML_COUNT}" -lt "${MIN_HTML_FILES}" ]; then
+  echo "Error: only ${HTML_COUNT} HTML files (< ${MIN_HTML_FILES}); refusing to deploy."
   exit 1
 fi
 
-# Post-process HTML safely (no sed). Inject:
-# - <meta name="robots" content="noindex, nofollow">
-# - <link rel="canonical" href="https://eee.buet.ac.bd/">
-# - Banner right after <body ...> (once)
-python3 - <<'PY'
+# robots.txt must NOT block HTML pages, otherwise crawlers never see the
+# per-page noindex. Non-HTML documents cannot carry a meta tag (and Pages
+# cannot set X-Robots-Tag), so block crawling of those instead.
+cat > "${OUT_DIR}/robots.txt" <<'EOF'
+User-agent: *
+Disallow: /*.pdf$
+Disallow: /*.doc$
+Disallow: /*.docx$
+Disallow: /*.ppt$
+Disallow: /*.pptx$
+Disallow: /*.xls$
+Disallow: /*.xlsx$
+EOF
+
+# Post-process HTML (no sed). For every page:
+# - replace any robots meta with noindex, nofollow
+# - replace any canonical (wget rewrites the origin's to a local path) with
+#   the page's own URL on the primary site
+# - insert the banner right after <body ...> (once)
+OUT_DIR="${OUT_DIR}" PRIMARY_URL="${PRIMARY_URL}" BANNER_TEXT="${BANNER_TEXT}" python3 - <<'PY'
 import os, re, sys
+from urllib.parse import quote
 
-out_dir = os.environ.get("OUT_DIR", "public")
-primary_url = os.environ.get("PRIMARY_URL", "https://eee.buet.ac.bd/")
-banner_html = os.environ.get("BANNER_HTML", "").strip("\n")
+out_dir = os.environ["OUT_DIR"]
+primary_url = os.environ["PRIMARY_URL"].rstrip("/") + "/"
+banner_text = os.environ["BANNER_TEXT"]
 
+banner_html = (
+    '<div data-mirror-banner="1" style="position:relative; z-index:9999; width:100%; '
+    'box-sizing:border-box; padding:10px 12px; background:#fff3cd; color:#664d03; '
+    'border-bottom:1px solid #ffecb5; font:14px/1.35 Arial, sans-serif;">'
+    f'<span>{banner_text}</span></div>'
+)
 robots_meta = '<meta name="robots" content="noindex, nofollow">'
-canonical = f'<link rel="canonical" href="{primary_url}">'
 
 head_re = re.compile(r"<head\b[^>]*>", re.IGNORECASE)
 body_re = re.compile(r"<body\b[^>]*>", re.IGNORECASE)
+robots_re = re.compile(r"<meta\b[^>]*\bname\s*=\s*[\"']?robots[\"']?[^>]*>\s*", re.IGNORECASE)
+canonical_re = re.compile(r"<link\b[^>]*\brel\s*=\s*[\"']?canonical[\"']?[^>]*>\s*", re.IGNORECASE)
+banner_re = re.compile(r"data-mirror-banner\s*=\s*[\"']1[\"']", re.IGNORECASE)
 
-def inject_once(html: str) -> str:
-    # Inject into <head>
+def origin_url(rel_path: str) -> str:
+    """Map a wget output path back to the origin URL.
+
+    The origin uses extensionless URLs (/about/history), which wget
+    --adjust-extension saves as about/history.html; /x/ is saved as
+    x/index.html; ?query is kept in the filename before the added .html.
+    """
+    p = rel_path.replace(os.sep, "/")
+    if p.endswith(".html"):
+        p = p[: -len(".html")]
+    if p == "index" or p.endswith("/index"):
+        p = p[: -len("index")]
+    path, sep, query = p.partition("?")
+    url = primary_url + quote(path, safe="/:@-._~!$&'()*+,;=")
+    if sep:
+        url += "?" + quote(query, safe="=&/:@-._~!$'()*+,;")
+    return url
+
+def process(html: str, canonical_url: str) -> str:
+    html = robots_re.sub("", html)
+    html = canonical_re.sub("", html)
     m = head_re.search(html)
     if m:
-        head_tag = m.group(0)
-        insert_lines = []
-        if not re.search(r'<meta\s+name=["\']robots["\']', html, re.IGNORECASE):
-            insert_lines.append(robots_meta)
-        if not re.search(r'<link\s+rel=["\']canonical["\']', html, re.IGNORECASE):
-            insert_lines.append(canonical)
-        if insert_lines:
-            injected = head_tag + "\n" + "\n".join(insert_lines)
-            html = html[:m.start()] + injected + html[m.end():]
-
-    # Inject banner into <body>
-    if banner_html and not re.search(r'data-mirror-banner=["\']1["\']', html, re.IGNORECASE):
+        tags = f'\n{robots_meta}\n<link rel="canonical" href="{canonical_url}">'
+        html = html[: m.end()] + tags + html[m.end():]
+    if not banner_re.search(html):
         m2 = body_re.search(html)
         if m2:
-            body_tag = m2.group(0)
-            injected_body = body_tag + "\n" + banner_html + "\n"
-            html = html[:m2.start()] + injected_body + html[m2.end():]
-
+            html = html[: m2.end()] + "\n" + banner_html + "\n" + html[m2.end():]
     return html
 
-count = 0
+count = banners = 0
 for root, _, files in os.walk(out_dir):
     for fn in files:
         if not fn.lower().endswith(".html"):
@@ -113,32 +149,24 @@ for root, _, files in os.walk(out_dir):
         try:
             with open(path, "rb") as f:
                 data = f.read()
-            # Try utf-8; fall back to latin-1 to avoid crashing on odd encodings
+            # Try utf-8; fall back to latin-1 (lossless round trip)
             try:
-                text = data.decode("utf-8")
-                enc = "utf-8"
+                text, enc = data.decode("utf-8"), "utf-8"
             except UnicodeDecodeError:
-                text = data.decode("latin-1")
-                enc = "latin-1"
+                text, enc = data.decode("latin-1"), "latin-1"
 
-            new_text = inject_once(text)
+            new_text = process(text, origin_url(os.path.relpath(path, out_dir)))
             if new_text != text:
                 with open(path, "wb") as f:
                     f.write(new_text.encode(enc, errors="replace"))
             count += 1
+            banners += bool(banner_re.search(new_text))
         except Exception as e:
             print(f"Warning: failed to process {path}: {e}", file=sys.stderr)
 
-print(f"Injected SEO tags + banner into {count} HTML files.")
+print(f"Processed {count} HTML files; banner present in {banners}.")
+if count and banners < count * 0.9:
+    sys.exit("Error: banner missing from more than 10% of pages.")
 PY
-# pass variables to python via environment
-export OUT_DIR PRIMARY_URL BANNER_HTML
-
-# Optional: if wget failed with anything other than 0 or 8, fail the job
-# (0 = perfect, 8 = some HTTP errors but usually usable mirror)
-if [ "${WGET_RC}" -ne 0 ] && [ "${WGET_RC}" -ne 8 ]; then
-  echo "wget failed with exit code ${WGET_RC}; refusing to deploy."
-  exit 1
-fi
 
 echo "Mirror generated in: ${OUT_DIR}"
