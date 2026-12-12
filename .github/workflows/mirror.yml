@@ -3,9 +3,9 @@ name: Mirror eee.buet.ac.bd to buet-eee.github.io
 on:
   workflow_dispatch:
   schedule:
-    # Fridays 11:00 UTC = 17:00 Asia/Dhaka (UTC+6, no DST). GitHub may
+    # Fridays 15:00 UTC = 21:00 Asia/Dhaka (UTC+6, no DST). GitHub may
     # start scheduled runs late under load.
-    - cron: "0 11 * * 5"
+    - cron: "0 15 * * 5"
 
 permissions:
   contents: read
@@ -45,7 +45,7 @@ jobs:
 
   # GitHub disables scheduled workflows in public repos after 60 days without
   # repository activity. Push an empty commit when the repo has been idle for
-  # 45 days so the daily schedule keeps running.
+  # 45 days so the weekly schedule keeps running.
   keepalive:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
